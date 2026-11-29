@@ -15,6 +15,29 @@ from gfields.tests.test_factorized_column_ply import save_factors
 
 @unittest.skipUnless(mi.variant().startswith('cuda'), 'FGC LUT rendering requires CUDA textures')
 class FgcLutTests(unittest.TestCase):
+    def test_per_xz_height_weights_bake_distinct_profiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, _, path = save_factors(directory, per_xz_y_weights=True)
+            factors = load_ellipsoid_ply(path, use_factorized_columns_representation=True)
+            tables = load_fgc_luts(path, directory, 128, 128)
+        self.assertEqual(tables['xz'].shape, (4, 128, 128))
+        self.assertFalse(np.allclose(tables['y'][0], tables['y'][1]))
+
+        # evaluate each texture pair at its xz center and first axial center.
+        x, z = factors['column_center_xz'].T
+        y = np.repeat(factors['primitive_center_y'].reshape(2, 3)[:, 0], 2)
+        scale_y = np.repeat(factors['primitive_scale_y'].reshape(2, 3), 2, axis=0)
+        center_y = np.repeat(factors['primitive_center_y'].reshape(2, 3), 2, axis=0)
+        q = ((y[:, None] - center_y) / scale_y) ** 2
+        axial = np.sum(np.where(q <= factors['extent']**2, factors['y_weight'].reshape(4, 3) *
+                               np.exp(-0.5 * q) / (np.sqrt(2 * np.pi) * scale_y), 0), axis=1)
+        xz = factors['xz_weight'] / (2 * np.pi * factors['column_scale_xz'].prod(axis=1))
+        expected = np.repeat(factors['group_opacity'], 2) * xz * axial
+        volume = FgcLutVolume(tables)
+        actual = volume._density(mi.Point3f(x, y, z), volume.lower, volume.upper,
+                                 dr.arange(mi.UInt32, 4), volume.weights, True)
+        np.testing.assert_allclose(actual.numpy(), expected, rtol=0.01)
+
     def test_cached_textures_match_factor_values(self):
         with tempfile.TemporaryDirectory() as directory:
             _, _, _, path = save_factors(directory)
@@ -69,6 +92,69 @@ class FgcLutTests(unittest.TestCase):
         self.assertTrue(np.all(distance >= 1.0))
         for t, depth in [(1.125, 0.125), (1.5, 1.0), (2.0, 2.0)]:
             self.assertAlmostEqual(np.mean(distance >= t), np.exp(-depth), delta=0.012)
+
+    def test_bvh_preserves_lut_candidates_and_sampling(self):
+        # cover ordinary hits, saturated slots, interior starts and a clipped miss.
+        boxes = np.zeros((10, 3), np.float32)
+        boxes[:9, 0] = np.arange(9) * 0.01
+        boxes[9, 0] = 2
+        tables = dict(xz=np.ones((10, 4, 4), np.float16), y=np.ones((10, 4), np.float16),
+                      lower=boxes, upper=boxes + 1, weights=np.linspace(0.2, 1, 10, dtype=np.float32))
+        rays = mi.Ray3f(mi.Point3f([0.5, 2.5, 2.5, 2.5, 0.5, 2.95], [-1, 0.5, -1, -1, 0.5, -1],
+                                  [0.5, 0.5, 0.5, 0.5, 0.5, 0.95]), mi.Vector3f(0, 1, 0))
+        rays.maxt = mi.Float([3, 0.2, 0.5, 2, 2, 3])
+        active = mi.Bool([True, True, True, False, True, True])
+        brute, bvh = FgcLutVolume(tables), FgcLutVolume(tables, use_bvh=True)
+
+        # compare exact intervals before comparing sampled results.
+        candidates = []
+        for volume in (brute, bvh):
+            lanes, _, _, _, _, groups, _, near, far = volume._candidate_segments(rays, active)
+            candidates.append(sorted(zip(lanes.numpy(), groups.numpy(), near.numpy(), far.numpy())))
+        self.assertEqual([sum(row[0] == lane for row in candidates[1]) for lane in range(6)], [9, 1, 0, 0, 9, 1])
+        np.testing.assert_array_equal(candidates[0], candidates[1])
+        for tracking in (False, True):
+            brute.use_tracking = bvh.use_tracking = tracking
+            seed = mi.UInt32([3, 7, 8, 1, 42, 5])
+            np.testing.assert_allclose(brute.sample_free_flight(rays, 0.025, seed, active).numpy(),
+                                       bvh.sample_free_flight(rays, 0.025, seed, active).numpy(), rtol=1e-6)
+            np.testing.assert_allclose(brute.transmittance(rays, 0.025, seed).numpy(),
+                                       bvh.transmittance(rays, 0.025, seed).numpy(), rtol=1e-6)
+
+        # cover wavefronts with only saturated rays or with no candidate at all.
+        for x in (0.5, 5):
+            ray = mi.Ray3f(mi.Point3f(x, -1, 0.5), mi.Vector3f(0, 1, 0))
+            seed = mi.UInt32(3)
+            np.testing.assert_allclose(brute.sample_free_flight(ray, 0.025, seed).numpy(),
+                                       bvh.sample_free_flight(ray, 0.025, seed).numpy(), rtol=1e-6)
+
+    def test_tracking_matches_integrated_nonuniform_texture(self):
+        # overlap two nonuniform columns and clip the ray before both columns end.
+        tables = dict(xz=np.ones((2, 4, 4), np.float16),
+                      y=np.array([[0.0, 0.25, 1.0, 0.5], [0.75, 1.0, 0.125, 0.0]], np.float16),
+                      lower=np.array([[0, 0, 0], [0, 0.25, 0]], np.float32),
+                      upper=np.array([[1, 1, 1], [1, 1.25, 1]], np.float32), weights=np.array([1, 2], np.float32))
+        volume = FgcLutVolume(tables)
+        probe = mi.Ray3f(mi.Point3f(0.5, 0.125, 0.5), mi.Vector3f(0, 1, 0))
+        probe.maxt = 0.625
+        expected = float(dr.exp(-volume.optical_depth(probe, 0.0005))[0])
+
+        # compare the no-collision frequency and mean ratio-tracking estimator.
+        count = 65_536
+        rays = mi.Ray3f(dr.repeat(probe.o, count), probe.d)
+        rays.maxt = probe.maxt
+        rng = mi.PCG32(count, initseq=dr.arange(mi.UInt64, count))
+        distance = volume.sample_free_flight(rays, 1.0, rng.next_uint32()).numpy()
+        transmission = volume.transmittance(rays, 1.0, rng.next_uint32()).numpy()
+        self.assertTrue(np.all(distance[np.isfinite(distance)] < float(probe.maxt[0])))
+        self.assertTrue(np.all((transmission >= 0) & (transmission <= 1)))
+        self.assertAlmostEqual(float(np.isinf(distance).mean()), expected, delta=0.009)
+        self.assertAlmostEqual(float(transmission.mean()), expected, delta=0.009)
+
+        # a ray outside every column has no collision and unit transmittance.
+        miss = mi.Ray3f(mi.Point3f(2, 0, 2), probe.d)
+        self.assertTrue(np.isinf(float(volume.sample_free_flight(miss, 1.0, mi.UInt32(7))[0])))
+        self.assertEqual(float(volume.transmittance(miss, 1.0, mi.UInt32(7))[0]), 1.0)
 
     def test_multiple_bounces_restore_energy_in_conservative_medium(self):
         # compare direct transmission and scattering under constant colored illumination.

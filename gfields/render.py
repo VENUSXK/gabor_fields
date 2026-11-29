@@ -99,9 +99,20 @@ def build_flags_summary(args, render_mode: str, scattering_mode: str) -> str:
     tokens.append('ms' if scattering_mode == 'multi' else 'tomography')
     if getattr(args, 'use_fgc_lut', False):
         source = 'fit_lut' if args.fgc_lut_file else 'fgc_lut'
-        tokens.append(f'{source}_xz{args.fgc_lut_xz_res}_y{args.fgc_lut_y_res}_step{args.fgc_lut_step:g}')
+        sampling = 'tracking' if args.fgc_lut_sampling == 'tracking' else f'step{args.fgc_lut_step:g}'
+        tokens.append(f'{source}_xz{args.fgc_lut_xz_res}_y{args.fgc_lut_y_res}_{sampling}')
+        if args.use_fgc_bvh:
+            tokens.append('bvh')
     if getattr(args, 'stochastic_sampling', False):
         tokens.append('stochastic')
+    if getattr(args, 'use_fgc_planar_coverage', False):
+        tokens.append('fgc_planar_coverage')
+    if getattr(args, 'use_fgc_factor_mesh', False):
+        tokens.append('fgc_factor_mesh')
+    if getattr(args, 'use_fgc_delta_tracking', False):
+        tokens.append('delta_tracking')
+    if getattr(args, 'use_fgc_mixture_sampling', False):
+        tokens.append('mixture_sampling')
     tokens.append(f'spp{args.spp}')
     if getattr(args, 'refine', False):
         tokens.append('refine')
@@ -183,11 +194,20 @@ def parse_args():
     parser.add_argument('--use_columns_representation', action='store_true', help='Read compact column PLY; variable column counts use per-primitive geometry')
     parser.add_argument('--use_factorized_columns_representation', action='store_true', help='Read compact FGC PLY and expand into per-Gaussian geometry')
     parser.add_argument('--use_fgc_bvh', action='store_true', help='Use one analytic BVH bound per FGC group')
+    parser.add_argument('--use_fgc_xz_bvh', action='store_true', help='Use one analytic BVH bound per FGC XZ factor')
+    parser.add_argument('--use_fgc_planar_coverage', action='store_true', help='Use hardware XZ triangles for FGC point coverage')
+    parser.add_argument('--no_fgc_planar_coverage', action='store_true', help='Use ordinary per-Gaussian point coverage with FGC mesh boxes')
+    parser.add_argument('--use_fgc_factor_mesh', action='store_true', help='Use a triangle-mesh bounding box per FGC XZ Gaussian for free flight and shadows')
+    parser.add_argument('--use_fgc_delta_tracking', action='store_true', help='Use XZ Gaussian proposals for FGC mesh free-flight sampling')
+    parser.add_argument('--use_fgc_mixture_sampling', action='store_true', help='Sample one summed optical depth per FGC mesh box')
+    parser.add_argument('--use_fgc_grid_sampling', action='store_true', help='Sample free flight with a 4x4 FGC XZ grid and finite Gaussian supports')
     parser.add_argument('--use_fgc_lut', action='store_true', help='Render FGC transmittance or multiple scattering using baked XZ and Y textures')
     parser.add_argument('--fgc_lut_file', type=Path, help='Use a directly fitted .npz texture archive instead of baking the FGC asset')
     parser.add_argument('--fgc_lut_xz_res', type=int, default=64, help='Texture resolution on each XZ axis per FGC group')
     parser.add_argument('--fgc_lut_y_res', type=int, default=128, help='Texture resolution along Y per FGC group')
-    parser.add_argument('--fgc_lut_step', type=float, default=0.005, help='Maximum FGC LUT marching step in world units')
+    parser.add_argument('--fgc_lut_sampling', choices=('tracking', 'marching'), default='tracking',
+                        help='FGC LUT sampling mode (default: delta/ratio tracking)')
+    parser.add_argument('--fgc_lut_step', type=float, default=0.005, help='Maximum step in world units for FGC LUT marching')
     parser.add_argument('--multiple_scattering', action='store_true',
                         help='Enable multiple scattering rendering')
     parser.add_argument('--no_nee', action='store_true',
@@ -405,6 +425,8 @@ def _video_parse_args() -> argparse.Namespace:
     p.add_argument('--use_columns_representation', action='store_true', help='Read compact column PLY; variable column counts use per-primitive geometry')
     p.add_argument('--use_factorized_columns_representation', action='store_true', help='Read compact FGC PLY and expand into per-Gaussian geometry')
     p.add_argument('--use_fgc_bvh', action='store_true', help='Use one analytic BVH bound per FGC group')
+    p.add_argument('--use_fgc_xz_bvh', action='store_true', help='Use one analytic BVH bound per FGC XZ factor')
+    p.add_argument('--use_fgc_grid_sampling', action='store_true', help='Sample free flight with a 4x4 FGC XZ grid and finite Gaussian supports')
     p.add_argument('--motion', choices=['turntable', 'envmap'],
                    default='turntable', help='Camera orbit or rotating env map')
     p.add_argument('--envmap', default=str(default_envmap),
@@ -460,7 +482,8 @@ def _video_build_scene_dict(args, asset_dir) -> dict:
         detect_asset_info, load_pyramid_level, create_integrator_config,
         create_environment_config)
     info = detect_asset_info(str(asset_dir), use_columns_representation=args.use_columns_representation,
-                             use_factorized_columns_representation=args.use_factorized_columns_representation, use_fgc_bvh=args.use_fgc_bvh)
+                             use_factorized_columns_representation=args.use_factorized_columns_representation, use_fgc_bvh=args.use_fgc_bvh,
+                             use_fgc_xz_bvh=args.use_fgc_xz_bvh, use_fgc_grid_sampling=args.use_fgc_grid_sampling)
     scene_dict: dict = {
         'type': 'scene',
         'integrator': create_integrator_config(
@@ -498,12 +521,19 @@ def _video_auto_distance(scene_dict, args):
     return dist, center
 
 
+def _validate_fgc_grid_sampling(args, multiple_scattering):
+    # require the gaussian any-hit sampler before building the experiment grid.
+    if args.use_fgc_grid_sampling and (not multiple_scattering or not args.stochastic_sampling or not args.use_anyhit_sampling or args.no_anyhit):
+        raise ValueError('FGC grid sampling requires multiple scattering and enabled stochastic any-hit sampling')
+
+
 def run_video() -> None:
     from gfields.rendering.pipeline import (
         envmap_to_world_transform, get_asset_name, resolve_asset_path)
     from gfields.cameras import create_side_top_camera
     from gfields.rendering import video as video_io
     args = _video_parse_args()
+    _validate_fgc_grid_sampling(args, multiple_scattering=True)
     asset_dir = resolve_asset_path(args.asset)
     # Prefer the human-readable asset name (e.g. "smoke") over the resolved
     # "optimized_asset_pyrN" subfolder when naming the outputs.
@@ -569,6 +599,26 @@ def main():
             sys.argv[1:1] = RENDER_MODES[_mode]  # before user args -> user wins
     args = parse_args()
     apply_asset_render_defaults(args)
+    _validate_fgc_grid_sampling(args, args.multiple_scattering)
+    if args.use_fgc_delta_tracking and not args.use_fgc_factor_mesh:
+        raise ValueError('--use_fgc_delta_tracking requires --use_fgc_factor_mesh')
+    if args.use_fgc_mixture_sampling and (not args.use_fgc_factor_mesh or args.use_fgc_delta_tracking):
+        raise ValueError('--use_fgc_mixture_sampling requires --use_fgc_factor_mesh and replaces delta tracking')
+    # keep mesh boxes independent of the optional planar coverage path.
+    if args.use_fgc_factor_mesh:
+        if args.use_fgc_bvh or args.use_fgc_xz_bvh or args.use_fgc_grid_sampling:
+            raise ValueError('--use_fgc_factor_mesh replaces the FGC AABB and grid sampling modes')
+    args.use_fgc_planar_coverage &= not args.no_fgc_planar_coverage
+
+    # require the gaussian any-hit path and preserve contiguous children in level zero.
+    if args.use_fgc_planar_coverage or args.use_fgc_factor_mesh:
+        if not (args.use_factorized_columns_representation and args.kernel == 'gaussian'
+                and args.multiple_scattering and args.stochastic_sampling
+                and args.use_anyhit_sampling and not args.no_anyhit):
+            raise ValueError('FGC mesh and planar coverage require FGC Gaussian multiple scattering with stochastic any-hit sampling')
+        if (args.max_level > 0 or args.render_pyramid_gaussian or args.render_pyramid_laplacian or args.use_fgc_lut
+                or args.primitive_subset is not None or args.prune_threshold is not None or args.refine):
+            raise ValueError('FGC mesh and planar coverage require complete level-zero FGC geometry')
     if args.fgc_lut_file and not args.use_fgc_lut:
         raise ValueError('--fgc_lut_file requires --use_fgc_lut')
     if args.use_fgc_lut:
@@ -577,10 +627,10 @@ def main():
             raise ValueError('--use_fgc_lut requires --use_factorized_columns_representation')
         if args.kernel not in ('gaussian', 'gabor_gaussian_mixture'):
             raise ValueError('--use_fgc_lut requires a Gaussian kernel')
-        if (args.use_fgc_bvh
+        if (args.use_fgc_xz_bvh or args.use_fgc_grid_sampling
                 or args.render_pyramid_gaussian or args.render_pyramid_laplacian or args.max_level > 0
                 or args.adaptive_extent or args.refine or args.prune_threshold is not None):
-            raise ValueError('--use_fgc_lut renders level zero without grouped BVH or per-primitive refinement')
+            raise ValueError('--use_fgc_lut requires level zero and full FGC groups')
         if (min(args.fgc_lut_xz_res, args.fgc_lut_y_res) < 2 or args.spp < 1
                 or not np.isfinite(args.fgc_lut_step) or args.fgc_lut_step <= 0
                 or not np.isfinite(args.asset_scale) or args.asset_scale <= 0
@@ -600,7 +650,7 @@ def main():
 
     # Check if this is a steerable asset
     if is_steerable_asset(args.asset):
-        if args.use_columns_representation or args.use_factorized_columns_representation or args.use_fgc_bvh:
+        if args.use_columns_representation or args.use_factorized_columns_representation or args.use_fgc_bvh or args.use_fgc_xz_bvh or args.use_fgc_grid_sampling:
             raise ValueError('Column representation cannot be used with a steerable asset')
         print("=" * 60)
         print("Steerable Asset Detected")
@@ -610,11 +660,11 @@ def main():
     
     # Detect pyramid asset structure
     asset_info = detect_asset_info(args.asset, use_columns_representation=args.use_columns_representation,
-                                   use_factorized_columns_representation=args.use_factorized_columns_representation, use_fgc_bvh=args.use_fgc_bvh)
-    if asset_info.fgc_tilt_levels and (getattr(args, 'use_fgc_planar_coverage', False) or args.use_fgc_lut):
-        raise ValueError('Tilted FGC assets require per-Gaussian rendering without planar coverage or LUTs')
-    if asset_info.fgc_per_xz_y_weight_levels and (getattr(args, 'use_fgc_planar_coverage', False) or args.use_fgc_lut):
-        raise ValueError('FGC per-XZ height weights require per-Gaussian rendering without planar coverage or LUTs')
+                                   use_factorized_columns_representation=args.use_factorized_columns_representation,
+                                   use_fgc_bvh=args.use_fgc_bvh and not args.use_fgc_lut,
+                                   use_fgc_xz_bvh=args.use_fgc_xz_bvh, use_fgc_grid_sampling=args.use_fgc_grid_sampling)
+    if asset_info.fgc_tilt_levels and (args.use_fgc_planar_coverage or args.use_fgc_factor_mesh or args.use_fgc_lut):
+        raise ValueError('Tilted FGC assets require per-Gaussian rendering')
     print(f"Detected asset: {asset_info}")
 
     # use the fitted archive's texture sizes when naming and rendering outputs.
@@ -732,9 +782,12 @@ def render_fgc_lut(args, asset_info, cameras, output_config, tables=None):
         ply_path = Path(asset_info.ply_folder) / 'root.primitives_pyr0.ply'
         cache_dir = Path(args.output) / '.fgc_lut_cache'
         tables = load_fgc_luts(ply_path, cache_dir, args.fgc_lut_xz_res, args.fgc_lut_y_res)
-    volume = FgcLutVolume(tables, args.asset_scale, args.opacity_scaler)
+    volume = FgcLutVolume(tables, args.asset_scale, args.opacity_scaler,
+                          use_tracking=args.fgc_lut_sampling == 'tracking', use_bvh=args.use_fgc_bvh)
     texture_bytes = tables['xz'].nbytes + tables['y'].nbytes
     print(f'Level 0: {volume.group_count} groups (FGC LUT, {texture_bytes / 2**20:.3f} MiB of FP16 texels)')
+    if args.use_fgc_bvh:
+        print(f'FGC LUT traversal: OptiX BVH with {volume.group_count} AABBs')
 
     # reuse the render settings for isotropic scattering and the environment emitter.
     settings = {}
@@ -859,6 +912,9 @@ def render_full_asset(args, asset_info: AssetInfo, cameras: List, output_config:
     
     # Determine effective number of levels
     max_level = asset_info.num_levels if args.max_level < 0 else min(args.max_level + 1, asset_info.num_levels)
+    use_fgc_coverage_mesh = args.use_fgc_planar_coverage or args.use_fgc_factor_mesh
+    if use_fgc_coverage_mesh and max_level != 1:
+        raise ValueError('Use --max_level 0 for FGC mesh and planar coverage')
     
     # Build scene dict with all levels
     scene_dict = {
@@ -932,9 +988,47 @@ def render_full_asset(args, asset_info: AssetInfo, cameras: List, output_config:
             extent_str = f"{level_extent:.3f}"
         print(f"Level {level}: {actual_count} primitives (visibility_mask={vis_bit}, extent={extent_str})")
 
+    if use_fgc_coverage_mesh:
+        from gfields.rendering.fgc_coverage import fgc_coverage_geometry
+
+        # add a coverage-only mesh that keeps the original child ids.
+        _, xz_count, y_count = asset_info.factorized_group_shapes[0]
+        entry = scene_dict['primitives_pyr0']
+        footprint_count = entry['centers'].shape[0] // y_count
+        if args.use_fgc_planar_coverage:
+            geometry = fgc_coverage_geometry(entry, y_count)
+            print(f'FGC coverage: {footprint_count} XZ footprints ({xz_count}/group), {2 * footprint_count} triangles')
+        else:
+            geometry = dict(entry, visibility_mask=0x80)
+            print(f'FGC coverage: {entry["centers"].shape[0]} per-Gaussian UV shells')
+
+        # keep factor boxes on the free-flight and shadow paths.
+        if args.use_fgc_factor_mesh:
+            entry.update(shell='box', fgc_y_count=y_count)
+            if args.use_fgc_delta_tracking:
+                entry['fgc_delta_tracking'] = True
+            if args.use_fgc_mixture_sampling:
+                entry['fgc_mixture_sampling'] = True
+            print(f'FGC free flight and shadows: {footprint_count} XZ mesh boxes ({12 * footprint_count} triangles)')
+        primitives = mi.load_dict(entry)
+        scene_dict.update(primitives_pyr0=primitives, fgc_coverage=geometry)
+
     # use the same frame timing and output as the lut renderer.
     scene = mi.load_dict(scene_dict)
-    render_frames(args, cameras, output_config, lambda camera: mi.render(scene, sensor=camera, spp=args.spp, seed=0))
+    if use_fgc_coverage_mesh:
+        integrator = scene.integrator()
+        integrator.fgc_coverage_render_shape = mi.ShapePtr(primitives)
+        if not args.use_fgc_planar_coverage:
+            integrator.fgc_gaussian_coverage_mask = geometry['visibility_mask']
+
+    # bound scratch memory for any-hit coverage without lowering spp or overlap capacity.
+    if args.multiple_scattering and args.stochastic_sampling and args.use_anyhit_sampling and not args.no_anyhit:
+        from gfields.rendering.coverage_tiles import render_coverage_tiles
+
+        render_frame = lambda camera: render_coverage_tiles(scene, camera, args.spp, args.max_overlaps)
+    else:
+        render_frame = lambda camera: mi.render(scene, sensor=camera, spp=args.spp, seed=0)
+    render_frames(args, cameras, output_config, render_frame)
 
     gc.collect()
     dr.flush_kernel_cache()

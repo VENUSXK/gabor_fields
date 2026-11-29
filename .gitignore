@@ -106,3 +106,9 @@ imgui.ini
 /results/
 /output/
 /docs/
+
+# Local Isabel experiment data and merged metrics
+/data/envmaps/qwantani_afternoon_puresky_4k.exr
+/data/isabel_qcloud_f48_slices/
+/data/volumes/QCLOUDf48.bin.f32
+/merged_txt/

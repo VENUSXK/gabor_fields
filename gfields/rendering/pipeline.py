@@ -64,6 +64,8 @@ class AssetInfo:
     primitive_count_per_column: Dict[int, Any] = field(default_factory=dict)
     use_factorized_columns_representation: bool = False
     use_fgc_bvh: bool = False
+    use_fgc_xz_bvh: bool = False
+    use_fgc_grid_sampling: bool = False
     factorized_group_shapes: Dict[int, tuple[int, int, int]] = field(default_factory=dict)
     fgc_tilt_levels: set[int] = field(default_factory=set)
     fgc_per_xz_y_weight_levels: set[int] = field(default_factory=set)
@@ -79,7 +81,9 @@ class AssetInfo:
             f"AssetInfo(path={self.path}, levels={self.num_levels}, "
             f"primitives={self.num_primitives}, extents={extent_summary}, "
             f"use_columns_representation={self.use_columns_representation}, primitives_per_column={self.primitives_per_column}, "
-            f"use_factorized_columns_representation={self.use_factorized_columns_representation}, factorized_group_shapes={self.factorized_group_shapes})"
+            f"use_factorized_columns_representation={self.use_factorized_columns_representation}, factorized_group_shapes={self.factorized_group_shapes}, "
+            f"use_fgc_bvh={self.use_fgc_bvh}, use_fgc_xz_bvh={self.use_fgc_xz_bvh}, "
+            f"use_fgc_grid_sampling={self.use_fgc_grid_sampling})"
         )
 
 
@@ -107,7 +111,8 @@ class SteerableAssetInfo:
 
 
 def detect_asset_info(asset_path: str | os.PathLike[str], use_columns_representation=False,
-                       use_factorized_columns_representation=False, use_fgc_bvh=False) -> AssetInfo:
+                       use_factorized_columns_representation=False, use_fgc_bvh=False, use_fgc_xz_bvh=False,
+                       use_fgc_grid_sampling=False) -> AssetInfo:
     """Auto-detect a pyramid asset's structure (num levels, primitive counts, extents).
 
     Reads the unified per-level store ``<asset>/data/root.primitives_pyr*.ply``.
@@ -116,6 +121,10 @@ def detect_asset_info(asset_path: str | os.PathLike[str], use_columns_representa
     """
     asset_path = str(asset_path)
     import gfields.io
+    # both fgc bvh modes retain the compact factor layout.
+    if use_fgc_grid_sampling and use_fgc_xz_bvh:
+        raise ValueError("FGC grid sampling uses one BVH proxy per group")
+    use_fgc_bvh = use_fgc_bvh or use_fgc_xz_bvh or use_fgc_grid_sampling
     if use_fgc_bvh and not use_factorized_columns_representation:
         raise ValueError("FGC BVH requires use_factorized_columns_representation")
     if use_columns_representation and use_factorized_columns_representation:
@@ -147,8 +156,6 @@ def detect_asset_info(asset_path: str | os.PathLike[str], use_columns_representa
                         raise ValueError('Tilted FGC assets require per-Gaussian traversal')
                 if a['per_xz_y_weights']:
                     fgc_per_xz_y_weight_levels.add(level)
-                    if use_fgc_bvh:
-                        raise ValueError('FGC per-XZ height weights require per-Gaussian traversal')
                 num_primitives[level] = int(np.prod(shape))
             elif use_columns_representation:
                 num_primitives[level] = len(a['primitive_center_y'])
@@ -168,6 +175,7 @@ def detect_asset_info(asset_path: str | os.PathLike[str], use_columns_representa
             use_columns_representation=use_columns_representation, primitives_per_column=primitives_per_column,
             primitive_count_per_column=primitive_count_per_column,
             use_factorized_columns_representation=use_factorized_columns_representation, use_fgc_bvh=use_fgc_bvh,
+            use_fgc_xz_bvh=use_fgc_xz_bvh, use_fgc_grid_sampling=use_fgc_grid_sampling,
             factorized_group_shapes=factorized_group_shapes, fgc_tilt_levels=fgc_tilt_levels,
             fgc_per_xz_y_weight_levels=fgc_per_xz_y_weight_levels)
 
@@ -337,13 +345,69 @@ def _fgc_bvh_properties(factors, world_scale, group_indices):
     j, k = factors['xz_gaussians_per_group'], factors['y_gaussians_per_group']
     xz = np.column_stack((factors['column_center_xz'] * world_scale, factors['column_scale_xz'] * world_scale,
                           factors['column_quaternions'])).reshape(group_count, j, 5)
+    # retain the packed y marginal; sampling reads each child's expanded opacity.
+    y_weights = factors['y_weight'].reshape(group_count, -1, k)
+    if factors['per_xz_y_weights']:
+        xz_weights = factors['xz_weight'].reshape(group_count, j, 1)
+        y_weights = (xz_weights * y_weights).sum(axis=1)
     y = np.column_stack((factors['primitive_center_y'] * world_scale, factors['primitive_scale_y'] * world_scale,
-                         factors['y_weight'])).reshape(group_count, k, 3)
+                         y_weights.ravel())).reshape(group_count, k, 3)
     if group_indices is not None:
         xz, y = xz[group_indices], y[group_indices]
 
     # send compact geometry and normalized y weights to optix.
     return {'fgc_xz_count': j, 'fgc_y_count': k, 'fgc_xz': mi.TensorXf(xz.reshape(-1, 5)), 'fgc_y': mi.TensorXf(y.reshape(-1, 3))}
+
+
+def _build_fgc_sampling_grid(centers, scales, quaternions, opacities, extent, j, k):
+    import mitsuba as mi
+
+    # derive finite support bounds from the final expanded scene parameters.
+    if not 1 <= j <= 32 or not 1 <= k <= 8 or j * k <= 1:
+        raise ValueError('FGC grid sampling requires J <= 32, K <= 8, and more than one primitive per group')
+    centers = np.asarray(centers, dtype=np.float64).reshape(-1, j, k, 3)
+    scales = np.asarray(scales, dtype=np.float64).reshape(centers.shape)
+    quats = np.asarray(quaternions, dtype=np.float64).reshape(-1, j, k, 4)
+    opacity = np.asarray(opacities, dtype=np.float64).reshape(centers.shape[:3])
+    extent = np.broadcast_to(extent, (opacity.size,)).reshape(opacity.shape)
+    if not all(np.isfinite(values).all() for values in (centers, quats, scales, opacity, extent)) or np.any(opacity < 0) or np.any(scales <= 0) or np.any(extent <= 0):
+        raise ValueError('FGC grid sampling requires finite nonnegative opacity and finite positive scales and extents')
+
+    # bound each xz footprint and the shared y range in world coordinates.
+    cos = 1.0 - 2.0 * quats[..., 1] ** 2
+    sin = 2.0 * quats[..., 1] * quats[..., 3]
+    sx, sy, sz = np.moveaxis(scales, -1, 0)
+    radii = np.stack((np.hypot(cos * sx, sin * sz), sy, np.hypot(sin * sx, cos * sz)), axis=-1)
+    radii *= extent[..., None] * 1.0001
+    lower, upper = centers - radii, centers + radii
+    lo, hi = lower.min(axis=(1, 2)), upper.max(axis=(1, 2))
+    lo = np.nextafter(lo.astype(np.float32), -np.inf).astype(np.float64)
+    hi = np.nextafter(hi.astype(np.float32), np.inf).astype(np.float64)
+    step = (hi[:, (0, 2)] - lo[:, (0, 2)]) / 4
+
+    # pack one conservative majorant and two 16-bit mask halves per cell.
+    cells = np.zeros((len(lo), 16, 3), dtype=np.float32)
+    bits = np.left_shift(np.uint32(1), np.arange(j, dtype=np.uint32))
+    peak = opacity / ((2.0 * np.pi) ** 1.5 * sx * sy * sz)
+    for cell in range(16):
+        ix, iz = cell % 4, cell // 4
+        x, z = np.moveaxis(lo[:, (0, 2)] + step * (np.array([ix, iz]) + 0.5), -1, 0)
+        dx, dz = x[:, None, None] - centers[..., 0], z[:, None, None] - centers[..., 2]
+        hx, hz = step[:, 0, None, None] * 0.5, step[:, 1, None, None] * 0.5
+
+        # bound the local coordinates over the entire cell, including its edges.
+        local_x = np.maximum(np.abs(cos * dx - sin * dz) - np.abs(cos) * hx - np.abs(sin) * hz, 0.0) / sx
+        local_z = np.maximum(np.abs(sin * dx + cos * dz) - np.abs(sin) * hx - np.abs(cos) * hz, 0.0) / sz
+        distance_sq = local_x ** 2 + local_z ** 2
+        overlaps = distance_sq <= extent ** 2 * 1.0002
+        mask = np.bitwise_or.reduce(np.where(overlaps.any(axis=2), bits, 0), axis=1)
+        bound = np.sum(np.where(overlaps, peak * np.exp(-0.5 * distance_sq), 0.0), axis=(1, 2))
+        cells[:, cell, 0] = bound * 1.001
+        cells[:, cell, 1] = mask & 0xffff
+        cells[:, cell, 2] = mask >> 16
+
+    # keep the grid in runtime geometry only; the ply remains factorized.
+    return mi.TensorXf(np.column_stack((lo, hi, cells.reshape(-1, 48))).astype(np.float32))
 
 
 def load_pyramid_level(
@@ -386,12 +450,12 @@ def load_pyramid_level(
             if shape != asset_info.factorized_group_shapes[level]:
                 raise ValueError('FGC PLY layout changed after asset detection')
             columns = FactorizedGaussianColumn.from_ply_factors(a)
-            if asset_info.use_fgc_bvh and (columns.use_group_tilt or columns.per_xz_y_weights):
-                raise ValueError('FGC tilt and per-XZ height weights require per-Gaussian traversal')
+            if asset_info.use_fgc_bvh and columns.use_group_tilt:
+                raise ValueError('Tilted FGC assets require per-Gaussian traversal')
             grouped_columns = asset_info.use_fgc_bvh
             if grouped_columns:
                 fgc_factors = a
-                primitives_per_column = shape[1] * shape[2]
+                primitives_per_column = shape[2] if asset_info.use_fgc_xz_bvh else shape[1] * shape[2]
         else:
             # restore the ordinary column geometry and its independent weights.
             names = ('column_quaternions', 'primitive_center_y', 'primitive_scale_y', 'primitive_opacity')
@@ -434,15 +498,16 @@ def load_pyramid_level(
         albedo = np.ones((num_prims, 3), dtype=np.float32)
 
     if primitive_subset is not None and grouped_columns:
-        # allow complete column selections only, preserving contiguous child order.
+        # keep complete factor groups so all proxies can use the same packed y factors.
+        group_size = shape[1] * shape[2] if fgc_factors is not None else primitives_per_column
         selected = np.asarray(np.arange(num_prims)[primitive_subset])
-        if selected.ndim != 1 or not selected.size or selected.size % primitives_per_column:
+        if selected.ndim != 1 or not selected.size or selected.size % group_size:
             raise ValueError('Column rendering requires a non-empty selection of complete columns')
-        groups = selected.reshape(-1, primitives_per_column)
-        expected = (groups[:, :1] // primitives_per_column) * primitives_per_column + np.arange(primitives_per_column)
+        groups = selected.reshape(-1, group_size)
+        expected = (groups[:, :1] // group_size) * group_size + np.arange(group_size)
         if not np.array_equal(groups, expected):
             raise ValueError('Primitive selection splits or reorders children inside a column; select complete columns')
-        group_indices = groups[:, 0] // primitives_per_column
+        group_indices = groups[:, 0] // group_size
 
     if primitive_subset is not None:
         centers = np.ascontiguousarray(centers[primitive_subset])
@@ -478,6 +543,8 @@ def load_pyramid_level(
         use_columns_representation=grouped_columns, primitives_per_column=primitives_per_column)
     if fgc_factors is not None:
         entry.update(_fgc_bvh_properties(fgc_factors, ws, group_indices))
+    if asset_info.use_fgc_grid_sampling:
+        entry['fgc_grid'] = _build_fgc_sampling_grid(centers, scales, quaternions, opacities * opacity_scale, extent_out, shape[1], shape[2])
     return entry
 
 

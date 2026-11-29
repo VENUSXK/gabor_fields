@@ -1,4 +1,5 @@
 """Check compact FGC assets, legacy formats, and per-Gaussian rendering."""
+from math import erf
 import tempfile
 import unittest
 from pathlib import Path
@@ -105,8 +106,14 @@ class FactorizedColumnPlyTests(unittest.TestCase):
                 np.testing.assert_allclose(loaded['y_weight'].reshape(4, 3).sum(axis=1), 1.0, atol=1e-7)
                 info = detect_asset_info(asset, use_factorized_columns_representation=True)
                 self.assertEqual(info.fgc_per_xz_y_weight_levels, {0})
-                with self.assertRaisesRegex(ValueError, 'per-Gaussian traversal'):
-                    detect_asset_info(asset, use_factorized_columns_representation=True, use_fgc_bvh=True)
+                if tilt:
+                    with self.assertRaisesRegex(ValueError, 'per-Gaussian traversal'):
+                        detect_asset_info(asset, use_factorized_columns_representation=True, use_fgc_bvh=True)
+                else:
+                    grouped = detect_asset_info(asset, use_factorized_columns_representation=True, use_fgc_bvh=True)
+                    entry = load_pyramid_level(grouped, 0)
+                    marginal = (loaded['xz_weight'].reshape(2, 2, 1) * loaded['y_weight'].reshape(2, 2, 3)).sum(axis=1)
+                    np.testing.assert_allclose(np.asarray(entry['fgc_y'])[:, 2], marginal.ravel())
                 geometry = load_pyramid_level(info, 0)
                 for key, values in zip(('centers', 'scales', 'quaternions', 'opacities'), factors.expand()):
                     np.testing.assert_allclose(np.asarray(geometry[key]).ravel(), values.numpy().T.ravel(), atol=1e-7, rtol=1e-6)
@@ -162,17 +169,29 @@ class FactorizedColumnPlyTests(unittest.TestCase):
 
     @unittest.skipUnless(mi.variant().startswith('cuda'), 'FGC BVH requires CUDA')
     def test_grouped_free_flight_matches_expanded_gaussians(self):
+        for per_xz_y_weights in (False, True):
+            with self.subTest(per_xz_y_weights=per_xz_y_weights):
+                self._check_grouped_free_flight(per_xz_y_weights)
+
+    def _check_grouped_free_flight(self, per_xz_y_weights):
         # compare identical expanded primitive ids with one analytic bound per primitive or group.
         with tempfile.TemporaryDirectory() as directory:
-            _, _, asset, _ = save_factors(directory)
+            _, _, asset, _ = save_factors(directory, per_xz_y_weights=per_xz_y_weights)
             options = {'use_factorized_columns_representation': True}
             info = detect_asset_info(asset, **options)
             grouped = detect_asset_info(asset, use_fgc_bvh=True, **options)
+            xz_grouped = detect_asset_info(asset, use_fgc_xz_bvh=True, **options)
             extents = np.linspace(2.4, 3.6, info.num_primitives[0], dtype=np.float32)
-            baseline, optimized = (load_pyramid_level(layout, 0, extent=extents) for layout in (info, grouped))
-            baseline['type'] = 'ellipsoids'
-            baseline.pop('shell')
-            scenes = [mi.load_dict({'type': 'scene', 'primitives': geometry}) for geometry in (baseline, optimized)]
+            entries = [load_pyramid_level(layout, 0, extent=extents) for layout in (info, grouped, xz_grouped)]
+            entries[0]['type'] = 'ellipsoids'
+            entries[0].pop('shell')
+
+            # keep the same logical y buffers with fewer children per proxy.
+            scenes = [mi.load_dict({'type': 'scene', 'primitives': geometry}) for geometry in entries]
+            self.assertEqual([scene.shapes()[0].primitive_count() for scene in scenes], [12, 2, 4])
+            np.testing.assert_array_equal(entries[1]['fgc_y'].numpy(), entries[2]['fgc_y'].numpy())
+            subset = load_pyramid_level(xz_grouped, 0, primitive_subset=slice(6, 12))
+            np.testing.assert_array_equal(subset['fgc_y'].numpy(), entries[2]['fgc_y'].numpy()[3:])
 
             # cover vertical, oblique, side, interior, restarted and clipped rays.
             seeds = mi.UInt32(np.arange(256, dtype=np.uint32) + 17)
@@ -190,11 +209,53 @@ class FactorizedColumnPlyTests(unittest.TestCase):
                     direction = np.asarray(direction, dtype=np.float32) / np.linalg.norm(direction)
                     ray = mi.Ray3f(mi.Point3f(*origin), mi.Vector3f(*direction.tolist()))
                     ray.maxt = maxt
-                    expected, actual = (scene.ray_sample_ellipsoids(ray, seeds, mi.Float(restart)) for scene in scenes)
+                    # compare sample distances, original child ids, and deterministic optical depth.
+                    expected, *results = (scene.ray_sample_ellipsoids(ray, seeds, mi.Float(restart)) for scene in scenes)
                     valid = np.isfinite(expected[0].numpy())
                     self.assertEqual(bool(valid.any()), has_events)
-                    np.testing.assert_allclose(actual[0].numpy(), expected[0].numpy(), rtol=4e-5, atol=4e-6)
-                    np.testing.assert_array_equal(actual[2].numpy()[valid], expected[2].numpy()[valid])
+                    for actual in results:
+                        np.testing.assert_allclose(actual[0].numpy(), expected[0].numpy(), rtol=4e-5, atol=4e-6)
+                        np.testing.assert_array_equal(actual[2].numpy()[valid], expected[2].numpy()[valid])
+                    flag = int(mi.RayFlags.TransmittanceEllipsoids)
+                    tau, *other_tau = (scene.ray_transmittance_ellipsoids(ray, mi.UInt32(0), flag).numpy() for scene in scenes)
+                    np.testing.assert_allclose(other_tau, np.broadcast_to(tau, (2, *tau.shape)), rtol=4e-5, atol=4e-6)
+
+    @unittest.skipUnless(mi.variant().startswith('cuda'), 'FGC grid sampling requires CUDA')
+    def test_grid_free_flight_matches_finite_gaussian_cdf(self):
+        for per_xz_y_weights in (False, True):
+            with self.subTest(per_xz_y_weights=per_xz_y_weights):
+                self._check_grid_free_flight(per_xz_y_weights)
+
+    def _check_grid_free_flight(self, per_xz_y_weights):
+        # use a vertical ray so all truncated gaussian integrals have an analytic reference.
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, asset, _ = save_factors(directory, per_xz_y_weights=per_xz_y_weights)
+            info = detect_asset_info(asset, use_factorized_columns_representation=True, use_fgc_grid_sampling=True)
+            geometry = load_pyramid_level(info, 0, extent=2.5, opacity_scale=0.09)
+            scene = mi.load_dict({'type': 'scene', 'primitives': geometry})
+            self.assertEqual(geometry['fgc_grid'].shape, (2, 54))
+
+            # keep the xz point fixed while the ray crosses several y supports.
+            ray = mi.Ray3f(mi.Point3f(-0.3, -0.6, -0.2), mi.Vector3f(0, 1, 0))
+            ray.maxt = 1.2
+            seeds = mi.UInt32(np.arange(65536, dtype=np.uint32) + 11)
+            sampled, _, _, _ = scene.ray_sample_ellipsoids(ray, seeds, mi.Float(0))
+            distances = sampled.numpy()
+            centers, scales, quat, opacity = (np.asarray(geometry[key]) for key in ('centers', 'scales', 'quaternions', 'opacities'))
+
+            # integrate the finite y intervals of the child ellipsoids hit by the fixed xz point.
+            dx, dz = -0.3 - centers[:, 0], -0.2 - centers[:, 2]
+            cosine, sine = 1.0 - 2.0 * quat[:, 1] ** 2, 2.0 * quat[:, 1] * quat[:, 3]
+            q_xz = ((cosine * dx - sine * dz) / scales[:, 0]) ** 2 + ((sine * dx + cosine * dz) / scales[:, 2]) ** 2
+            radius = np.sqrt(np.maximum(6.25 - q_xz, 0.0)) * scales[:, 1]
+            start = np.maximum(-0.6, centers[:, 1] - radius)
+            mass = opacity.ravel() * np.exp(-0.5 * q_xz) / (2.0 * np.pi * scales[:, 0] * scales[:, 2])
+            for t in (0.35, 0.52, 0.66, 1.2):
+                end = np.minimum(-0.6 + t, centers[:, 1] + radius)
+                lower = (start - centers[:, 1]) / (np.sqrt(2) * scales[:, 1])
+                upper = (np.maximum(end, start) - centers[:, 1]) / (np.sqrt(2) * scales[:, 1])
+                tau = sum(m * (erf(b) - erf(a)) * 0.5 for m, a, b in zip(mass, lower, upper))
+                self.assertAlmostEqual(float(np.mean(distances < t)), -np.expm1(-tau), delta=0.012)
 
     def test_zero_weights(self):
         # represent exact zero factors with negative infinity logits when loading.

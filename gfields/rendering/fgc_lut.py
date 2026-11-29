@@ -39,6 +39,15 @@ def fgc_factor_support(factors):
 
 
 def bake_fgc_luts(factors, xz_resolution, y_resolution):
+    # keep each xz factor's own height mixture when the asset uses per-xz weights.
+    if factors.get('per_xz_y_weights', False):
+        groups, j, k = (factors[name] for name in ('group_count', 'xz_gaussians_per_group', 'y_gaussians_per_group'))
+        weights = np.repeat(factors['group_opacity'], j) * factors['xz_weight'].reshape(-1)
+        factors = dict(factors, group_count=groups * j, xz_gaussians_per_group=1, per_xz_y_weights=False,
+                       group_opacity=weights, xz_weight=np.ones_like(weights))
+        for name in ('primitive_center_y', 'primitive_scale_y'):
+            factors[name] = np.repeat(factors[name].reshape(groups, 1, k), j, axis=1).reshape(-1)
+
     # collect factor geometry and its reusable support bounds.
     groups, j, k = (factors[name] for name in ('group_count', 'xz_gaussians_per_group', 'y_gaussians_per_group'))
     extent = factors['extent']
@@ -122,7 +131,7 @@ def load_fgc_luts(ply_path, cache_dir, xz_resolution, y_resolution):
 
 
 class FgcLutVolume:
-    def __init__(self, tables, world_scale=1.0, opacity_scale=1.0):
+    def __init__(self, tables, world_scale=1.0, opacity_scale=1.0, *, use_tracking=True, use_bvh=False):
         # store xz and y textures in separate group layers at their texel centers.
         self.group_count = len(tables['weights'])
         self.xz = mi.Texture3f16(dr.cuda.ad.TensorXf16(tables['xz'][..., None]))
@@ -131,7 +140,29 @@ class FgcLutVolume:
         # follow the existing asset scaling of centers and normalized gaussian mass.
         self.lower = mi.Point3f(np.ascontiguousarray(tables['lower'].T * world_scale))
         self.upper = mi.Point3f(np.ascontiguousarray(tables['upper'].T * world_scale))
-        self.weights = mi.Float(tables['weights'] * (opacity_scale / world_scale**3))
+        weights = tables['weights'] * (opacity_scale / world_scale**3)
+        self.weights = mi.Float(weights)
+        self.bvh = None
+        if use_bvh:
+            # upload one exact texture domain per optix custom primitive.
+            lower, upper = (np.asarray(tables[key] * world_scale, np.float32) for key in ('lower', 'upper'))
+            bounds = np.concatenate((lower, upper), axis=1)
+            entry = dict(type='ellipsoids', fgc_lut_bounds=mi.TensorXf(bounds),
+                         centers=mi.TensorXf((lower + upper) * 0.5), scales=mi.TensorXf((upper - lower) * 0.5),
+                         quaternions=mi.TensorXf(np.tile(np.array([0, 0, 0, 1], np.float32), (self.group_count, 1))),
+                         extent=1.0)
+            self.bvh = mi.load_dict(dict(type='scene', columns=entry))
+        self.use_tracking = use_tracking
+        if use_tracking:
+            # interpolated nonnegative texels stay below the product of their peaks.
+            xz, y = tables['xz'], tables['y']
+            if any(np.any(data < 0) or not np.isfinite(data).all() for data in (xz, y, weights)):
+                raise ValueError('FGC LUT tracking requires finite nonnegative densities')
+            peak = xz.max(axis=(1, 2)).astype(np.float32) * y.max(axis=1).astype(np.float32)
+            majorants = np.asarray(weights * peak * 1.00001, dtype=np.float32)
+            if not np.isfinite(majorants).all():
+                raise ValueError('FGC LUT tracking requires finite majorants')
+            self.majorants = mi.Float(majorants)
 
     def _density(self, point, lower, upper, group, weight, active):
         # look up both factors in the selected group and restore their density amplitude.
@@ -144,14 +175,58 @@ class FgcLutVolume:
 
     def sample_free_flight(self, ray, step_size, seed, active=True):
         # the nearest event from independent groups samples their summed extinction.
+        if self.use_tracking:
+            return self._track_groups(ray, mi.Bool(active), mi.UInt32(seed), sample_distance=True)
         return self._march_groups(ray, step_size, mi.Bool(active), mi.UInt32(seed))
 
-    def _march_groups(self, ray, step_size, active, seed=None):
-        # find the overlapping ray and group bounds before evaluating any density.
-        sample_distance = seed is not None
+    def transmittance(self, ray, step_size, seed):
+        if self.use_tracking:
+            return self._track_groups(ray, mi.Bool(True), mi.UInt32(seed), sample_distance=False)
+        return dr.exp(-self.optical_depth(ray, step_size))
+
+    def _bvh_pairs(self, ray, active):
+        # collect a small number of ids per ray and rescan only saturated slots.
         ray_count = dr.width(ray.o)
-        pairs = dr.arange(mi.UInt32, ray_count * self.group_count)
-        group, ray_index = pairs % self.group_count, pairs // self.group_count
+        capacity = min(8, self.group_count)
+        buffer = dr.empty(mi.UInt32, 2 * capacity * ray_count)
+        slots = dr.arange(mi.UInt32, ray_count)
+        addresses = mi.UInt64(mi.device_address(buffer)) + mi.UInt64(slots) * (8 * capacity)
+        counts = self.bvh.ray_collect_ellipsoids(ray, addresses, capacity, active)
+        dr.eval(counts)
+        saturated = (counts == capacity) if capacity < self.group_count else dr.full(mi.Bool, False, ray_count)
+
+        # compact valid ids before touching the texture bounds.
+        pairs = dr.arange(mi.UInt32, ray_count * capacity)
+        ray_index = pairs // capacity
+        valid = (pairs % capacity < dr.gather(mi.UInt32, counts, ray_index)) & ~dr.gather(mi.Bool, saturated, ray_index)
+        slots = dr.compress(valid)
+        overflow = dr.compress(saturated)
+        group, ray_index = slots, slots
+        if dr.width(slots):
+            group = dr.gather(mi.UInt32, buffer, 2 * slots + 1)
+            ray_index = slots // capacity
+        if not dr.width(overflow):
+            return group, ray_index
+
+        # rebuild all pairs for saturated rays so no candidate is lost.
+        pairs = dr.arange(mi.UInt32, dr.width(overflow) * self.group_count)
+        overflow_rays = dr.gather(mi.UInt32, overflow, pairs // self.group_count)
+        overflow_groups = pairs % self.group_count
+        if not dr.width(slots):
+            return overflow_groups, overflow_rays
+        return dr.concat([group, overflow_groups]), dr.concat([ray_index, overflow_rays])
+
+    def _candidate_segments(self, ray, active):
+        # compute the same clipped intervals for both candidate sources.
+        if self.bvh is None:
+            pairs = dr.arange(mi.UInt32, dr.width(ray.o) * self.group_count)
+            group, ray_index = pairs % self.group_count, pairs // self.group_count
+        else:
+            group, ray_index = self._bvh_pairs(ray, active)
+        if not dr.width(ray_index):
+            # an entire wavefront can miss after scattering.
+            point, direction, scalar = mi.Point3f(), mi.Vector3f(), mi.Float()
+            return ray_index, point, direction, point, point, group, scalar, scalar, scalar
         origin = dr.gather(mi.Point3f, ray.o, ray_index)
         direction = dr.gather(mi.Vector3f, ray.d, ray_index)
         lower = dr.gather(mi.Point3f, self.lower, group)
@@ -165,19 +240,75 @@ class FgcLutVolume:
         hit = dr.gather(mi.Bool, active, ray_index) & (near < far) & (weight > 0)
         hit &= ~dr.any(parallel & ((origin < lower) | (origin > upper)))
 
-        # compact misses and integrate each surviving group with midpoint steps.
+        # compact misses and keep each pair's original ray and group ids.
         indices = dr.compress(hit)
-        if dr.width(indices) == 0:
+        return tuple(dr.gather(type(value), value, indices)
+                     for value in (ray_index, origin, direction, lower, upper, group, weight, near, far))
+
+    @staticmethod
+    def _first_event(ray_count, ray_index, distance):
+        # unsigned float bits preserve the order of nonnegative distances for cuda atomic min.
+        first = dr.full(mi.UInt32, 0x7f800000, ray_count)
+        dr.scatter_reduce(dr.ReduceOp.Min, first, dr.reinterpret_array(mi.UInt32, distance), ray_index)
+        return dr.reinterpret_array(mi.Float, first)
+
+    def _track_groups(self, ray, active, seed, *, sample_distance):
+        ray_count = dr.width(ray.o)
+        ray_index, origin, direction, lower, upper, group, weight, near, far = self._candidate_segments(ray, active)
+        if dr.width(ray_index) == 0:
+            return dr.full(mi.Float, dr.inf if sample_distance else 1.0, ray_count)
+
+        # use independent proposals for each ray and group, measured along the ray parameter.
+        majorant = dr.gather(mi.Float, self.majorants, group)
+        rate = majorant * dr.norm(direction)
+        # use a zero lane offset so the same ray and group keep their stream after reordering.
+        rng = mi.PCG32(1, initstate=mi.UInt64(dr.gather(mi.UInt32, seed, ray_index)), initseq=mi.UInt64(group))
+
+        def keep_tracking(t, result, _rng):
+            pending = (result == dr.inf) if sample_distance else dr.isfinite(result)
+            return pending & (t < far) & (rate > 0)
+
+        def track(t, result, rng):
+            active = keep_tracking(t, result, rng)
+            step = -dr.log(dr.maximum(rng.next_float32(active), 1e-38)) / dr.select(active, rate, 1.0)
+
+            # move at least one ulp when the sampled step rounds to zero.
+            next_t = dr.reinterpret_array(mi.Float, dr.reinterpret_array(mi.UInt32, dr.abs(t)) + 1)
+            t = dr.maximum(t + step, next_t)
+            inside = active & (t < far)
+            density = self._density(origin + direction * t, lower, upper, group, weight, inside)
+            fraction = dr.clip(density / dr.select(inside, majorant, 1.0), 0.0, 1.0)
+            if sample_distance:
+                accept = inside & (rng.next_float32(inside) < fraction)
+                result = dr.select(accept, t, result)
+            else:
+                result += dr.log(1.0 - dr.select(inside, fraction, 0.0))
+            return t, result, rng
+
+        _, result, _ = dr.while_loop((near, dr.full(mi.Float, dr.inf if sample_distance else 0.0, dr.width(group)), rng),
+                                     keep_tracking, track, label='fgc LUT delta tracking' if sample_distance else 'fgc LUT ratio tracking')
+        if sample_distance:
+            return self._first_event(ray_count, ray_index, result)
+
+        # sum log-transmittances because cuda has atomic add but no float atomic multiply.
+        log_transmittance = dr.zeros(mi.Float, ray_count)
+        dr.scatter_reduce(dr.ReduceOp.Add, log_transmittance, result, ray_index)
+        return dr.exp(log_transmittance)
+
+    def _march_groups(self, ray, step_size, active, seed=None):
+        # retain midpoint integration as the deterministic reference and legacy sampling mode.
+        sample_distance = seed is not None
+        ray_count = dr.width(ray.o)
+        ray_index, origin, direction, lower, upper, group, weight, near, far = self._candidate_segments(ray, active)
+        if dr.width(ray_index) == 0:
             return dr.full(mi.Float, dr.inf if sample_distance else 0.0, ray_count)
-        origin, direction, lower, upper, group, weight, near, far = (
-            dr.gather(type(value), value, indices) for value in (origin, direction, lower, upper, group, weight, near, far))
         count = mi.UInt32(dr.ceil((far - near) / step_size))
         spacing = (far - near) / count
 
         # sample an exponential optical depth independently for every candidate group.
         if sample_distance:
-            ray_seed = dr.gather(mi.UInt32, seed, indices // self.group_count)
-            rng = mi.PCG32(dr.width(indices), initstate=mi.UInt64(ray_seed), initseq=mi.UInt64(group))
+            ray_seed = dr.gather(mi.UInt32, seed, ray_index)
+            rng = mi.PCG32(1, initstate=mi.UInt64(ray_seed), initseq=mi.UInt64(group))
             threshold = -dr.log(dr.maximum(1.0 - rng.next_float32(), 1e-38))
             threshold = dr.maximum(threshold, 1e-8)
 
@@ -200,12 +331,9 @@ class FgcLutVolume:
 
         # reduce the independent group results back to one value per ray.
         if sample_distance:
-            # unsigned float bits preserve the order of nonnegative distances for cuda atomic min.
-            first = dr.full(mi.UInt32, 0x7f800000, ray_count)
-            dr.scatter_reduce(dr.ReduceOp.Min, first, dr.reinterpret_array(mi.UInt32, distance), indices // self.group_count)
-            return dr.reinterpret_array(mi.Float, first)
+            return self._first_event(ray_count, ray_index, distance)
         depth = dr.zeros(mi.Float, ray_count)
-        dr.scatter_reduce(dr.ReduceOp.Add, depth, integrated, indices // self.group_count)
+        dr.scatter_reduce(dr.ReduceOp.Add, depth, integrated, ray_index)
         return depth
 
     def _scatter(self, ray, rng, step_size, environment, albedo, max_depth, rr_depth):
@@ -254,10 +382,14 @@ class FgcLutVolume:
 
             # average pixel samples and keep working memory bounded per tile.
             if environment is None:
-                values = dr.exp(-self.optical_depth(ray, step_size))
+                values = self.transmittance(ray, step_size, rng.next_uint32())
             else:
                 values = dr.ravel(self._scatter(ray, rng, step_size, environment, albedo, max_depth, rr_depth))
             averaged = dr.mean(mi.TensorXf(values, shape=(size, spp, channels)), axis=1)
             dr.scatter(image, averaged.array, dr.arange(mi.UInt32, size * channels) + start * channels)
             dr.eval(image)
-        return mi.TensorXf(image, shape=(height, width, channels))
+
+        # export transmittance as rgb like the standard mitsuba renderer.
+        if channels == 1:
+            image = dr.repeat(image, 3)
+        return mi.TensorXf(image, shape=(height, width, 3))

@@ -68,6 +68,10 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
 
         self.use_anyhit = bool(props.get('use_anyhit', True))
         self.use_anyhit_sampling = bool(props.get('use_anyhit_sampling', False))
+        self.fgc_coverage_render_shape = None
+        self.fgc_gaussian_coverage_mask = 0
+        self._coverage_tile_lanes = 0
+        self._ah_buf = None
         self.grad_nee_transmittance = bool(props.get('grad_nee_transmittance', False))
         self.residual_weight_clamp = float(props.get('residual_weight_clamp', 1.0))
         self.truncate_at_shell = bool(props.get('truncate_at_shell', False))
@@ -162,11 +166,9 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
         primitives.resize(count, active)
         return primitives
 
-    @staticmethod
-    def _select_walk_mask(sampler, ray, active):
-        '''Gaussian-only single-level integrator: every level is always visible
-        (no stochastic-Laplacian / orientation per-ray selection).'''
-        return mi.UInt32(255)
+    def _select_walk_mask(self, sampler, ray, active):
+        # keep coverage-only uv shells invisible to render and shadow rays.
+        return mi.UInt32(255 ^ self.fgc_gaussian_coverage_mask)
 
     # ------------------------------------------------------------------
     # Any-hit fast paths: single-traversal distance sampling + coverage
@@ -212,6 +214,13 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
             return float(dr.norm(bb.max - bb.min)) * 1.01
         return 2.0 * r_max * 1.05
 
+    def sample_rays(self, scene, sensor, sampler):
+        # keep crop-specific camera math outside the tiled path-tracing kernel.
+        rays = super().sample_rays(scene, sensor, sampler)
+        if self._coverage_tile_lanes:
+            dr.eval(rays)
+        return rays
+
     def _collect_covering(self, scene, x, d, mask, primitives, active):
         '''Rebuild `primitives` as the covering set at point `x` with one
         any-hit traversal (Scene.ray_collect_ellipsoids): the shader
@@ -223,9 +232,8 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
         cray.o = mi.Point3f(x)
         cray.d = mi.Vector3f(d)
         cray.maxt = mi.Float(self._ah_collect_maxt)
-        cray.mask = mi.UInt32(mask)
-        count = scene.ray_collect_ellipsoids(cray, self._ah_slot_addr,
-                                             k_cap, active)
+        cray.mask = mi.UInt32(self.fgc_gaussian_coverage_mask or mask)
+        count = scene.ray_collect_ellipsoids(cray, self._ah_slot_addr, k_cap, active)
         count = dr.minimum(count, mi.UInt32(k_cap))
         primitives.resize(count, active)
         return self._fill_stack_from_collect(primitives, count, active)
@@ -244,7 +252,11 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
         while active1:
             reg = dr.gather(mi.UInt32, self._ah_buf, base + 2 * k, active1)
             prm = dr.gather(mi.UInt32, self._ah_buf, base + 2 * k + 1, active1)
-            shape_ptr = dr.reinterpret_array(mi.ShapePtr, reg)
+            # use the original render shape for density, albedo and scattering.
+            if dr.hint(self.fgc_coverage_render_shape is not None, mode='scalar'):
+                shape_ptr = self.fgc_coverage_render_shape
+            else:
+                shape_ptr = dr.reinterpret_array(mi.ShapePtr, reg)
             primitives.write(PrimitiveID(shape_ptr, prm), k, active1)
             k += 1
             active1 &= (k < count)
@@ -465,7 +477,7 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
         # Every primitive entered on the way to the emitter: one traversal
         # returning the summed full-line signed optical depth.
         ray.maxt = ray.maxt * (1.0 - 1e-4)
-        ray.mask = mi.UInt32(255)  # gate requires deterministic NEE LOD
+        ray.mask = mi.UInt32(255 ^ self.fgc_gaussian_coverage_mask)  # gate requires deterministic NEE LOD
         tau_q = scene.ray_transmittance_ellipsoids(
             ray, mi.UInt32(0), int(mi.RayFlags.TransmittanceEllipsoids),
             active)
@@ -551,7 +563,7 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
         # Walk to the emitter with per-hit Bernoulli termination. Gaussian-only:
         # every level is visible (no per-ray NEE LOD selection).
         ray.maxt = ray.maxt * (1.0 - 1e-4)
-        ray.mask = mi.UInt32(255)
+        ray.mask = mi.UInt32(255 ^ self.fgc_gaussian_coverage_mask)
 
         if dr.hint(primal and self.use_anyhit
                    and not self.grad_nee_transmittance
@@ -656,15 +668,16 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
         if dr.hint(self._ah_sampling, mode='scalar'):
             k_cap = int(self.max_overlaps)
             lanes = max(dr.width(ray.o), 1)
-            buf = dr.zeros(mi.UInt32, 2 * k_cap * lanes)
-            dr.eval(buf)
-            self._ah_buf = buf
+            # reuse scratch across tile shapes; the query count bounds all reads.
+            capacity = 2 * k_cap * max(lanes, self._coverage_tile_lanes)
+            if dr.hint(not self._coverage_tile_lanes or self._ah_buf is None or dr.width(self._ah_buf) < capacity, mode='scalar'):
+                self._ah_buf = dr.zeros(mi.UInt32, capacity)
+                dr.eval(self._ah_buf)
             self._ah_slot = dr.arange(mi.UInt32, lanes)
             # Per-lane slot addresses, resolved here: device pointers cannot
             # be queried inside the symbolic loop below.
-            base = mi.device_address(buf)
-            self._ah_slot_addr = (mi.UInt64(base) + mi.UInt64(self._ah_slot)
-                                  * mi.UInt64(2 * k_cap * 4))
+            base = dr.opaque(mi.UInt64, mi.device_address(self._ah_buf))
+            self._ah_slot_addr = base + mi.UInt64(self._ah_slot) * mi.UInt64(2 * k_cap * 4)
             self._ah_collect_maxt = self._collect_range(scene)
 
         while active:
@@ -709,7 +722,7 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
                 ray2.o = mi.Point3f(ray.o)
                 ray2.d = dr.select(escaped_medium, -mei.wi, dr.normalize(dr.select(active_surface, si.p, mei.p) - ray2.o))
                 ray2.maxt = dr.select(escaped_medium, dr.inf, dr.norm(ray2.d))
-                ray2.mask = mi.UInt32(255)
+                ray2.mask = mi.UInt32(255 ^ self.fgc_gaussian_coverage_mask)
                 active2 = active_medium | active_surface | (escaped_medium & mi.Bool(self.use_indirect))
                 self.eval_transmittance(scene, sampler, ray2, primitives, L, δL, mode, active2)
 
@@ -924,6 +937,9 @@ class GfieldsPRBStochasticIntegrator(GfieldsPRBIntegrator):
             active &= dr.any((β != 0.0))
             active &= active_surface | active_medium
 
+        # evaluate tracing before crop-dependent film accumulation.
+        if dr.hint(primal and self._coverage_tile_lanes, mode='scalar'):
+            dr.eval(L, valid_ray)
         return L if primal else δL, valid_ray, [], L
 
     def to_string(self):
